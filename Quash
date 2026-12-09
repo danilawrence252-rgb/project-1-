@@ -1,0 +1,508 @@
+
+#define _POSIX_C_SOURCE 200809L
+
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <errno.h>
+
+#define MAX_COMMAND_LINE_LEN 1024
+#define MAX_COMMAND_LINE_ARGS 128
+#define MAX_PIPE_COMMANDS 32
+#define TIME_LIMIT 10
+
+char prompt[] = "> ";
+char delimiters[] = " \t\r\n";
+
+extern char **environ;
+
+volatile sig_atomic_t foreground_pgid = 0;
+volatile sig_atomic_t timed_out = 0;
+
+/* Handle the foreground process timeout. */
+void timer_handler(int signal_number) {
+    (void)signal_number;
+
+    if (foreground_pgid > 0) {
+        timed_out = 1;
+        kill(-foreground_pgid, SIGKILL);
+    }
+}
+
+/* Tokenize commands and expand environment variables. */
+int tokenize(char *command_line, char *arguments[],
+             char expanded[][MAX_COMMAND_LINE_LEN]) {
+
+    int count = 0;
+    char *token = strtok(command_line, delimiters);
+
+    while (token != NULL &&
+           count < MAX_COMMAND_LINE_ARGS - 1) {
+
+        if (token[0] == '$') {
+            char *value = getenv(token + 1);
+
+            if (value != NULL) {
+                snprintf(expanded[count],
+                         MAX_COMMAND_LINE_LEN, "%s", value);
+            } else {
+                expanded[count][0] = '\0';
+            }
+
+            arguments[count] = expanded[count];
+
+        } else {
+            arguments[count] = token;
+        }
+
+        count++;
+        token = strtok(NULL, delimiters);
+    }
+
+    arguments[count] = NULL;
+    return count;
+}
+
+/* Execute built-in commands. */
+bool execute_builtin(char *arguments[]) {
+
+    if (arguments[0] == NULL) {
+        return true;
+    }
+
+    if (strcmp(arguments[0], "exit") == 0) {
+        exit(0);
+    }
+
+    if (strcmp(arguments[0], "pwd") == 0) {
+        char cwd[MAX_COMMAND_LINE_LEN];
+
+        if (getcwd(cwd, sizeof(cwd)) != NULL) {
+            printf("%s\n", cwd);
+        } else {
+            perror("pwd");
+        }
+
+        return true;
+    }
+
+    if (strcmp(arguments[0], "cd") == 0) {
+        char *directory = arguments[1];
+
+        if (directory == NULL) {
+            directory = getenv("HOME");
+        }
+
+        if (directory == NULL || chdir(directory) != 0) {
+            perror("cd");
+        }
+
+        return true;
+    }
+
+    if (strcmp(arguments[0], "echo") == 0) {
+        for (int i = 1; arguments[i] != NULL; i++) {
+            printf("%s", arguments[i]);
+
+            if (arguments[i + 1] != NULL) {
+                printf(" ");
+            }
+        }
+
+        printf("\n");
+        return true;
+    }
+
+    if (strcmp(arguments[0], "env") == 0) {
+
+        if (arguments[1] == NULL) {
+            for (int i = 0; environ[i] != NULL; i++) {
+                printf("%s\n", environ[i]);
+            }
+        } else {
+            char *value = getenv(arguments[1]);
+
+            if (value != NULL) {
+                printf("%s\n", value);
+            }
+        }
+
+        return true;
+    }
+
+    if (strcmp(arguments[0], "setenv") == 0) {
+
+        if (arguments[1] == NULL) {
+            fprintf(stderr,
+                    "Usage: setenv NAME=VALUE or setenv NAME VALUE\n");
+            return true;
+        }
+
+        char *equals = strchr(arguments[1], '=');
+
+        if (equals != NULL) {
+            *equals = '\0';
+
+            if (setenv(arguments[1], equals + 1, 1) != 0) {
+                perror("setenv");
+            }
+
+        } else if (arguments[2] != NULL) {
+
+            if (setenv(arguments[1], arguments[2], 1) != 0) {
+                perror("setenv");
+            }
+
+        } else {
+            fprintf(stderr,
+                    "Usage: setenv NAME=VALUE or setenv NAME VALUE\n");
+        }
+
+        return true;
+    }
+
+    return false;
+}
+
+/* Execute a single command in a child process. */
+void execute_child(char *arguments[],
+                   int input_fd, int output_fd,
+                   int background, pid_t pgid) {
+
+    pid_t pid = fork();
+
+    if (pid < 0) {
+        perror("fork");
+        return;
+    }
+
+    if (pid == 0) {
+
+        /* Put the child in its process group. */
+        if (pgid == 0) {
+            setpgid(0, 0);
+        } else {
+            setpgid(0, pgid);
+        }
+
+        /* Children must respond normally to Ctrl+C. */
+        signal(SIGINT, SIG_DFL);
+        signal(SIGALRM, SIG_DFL);
+
+        if (input_fd != STDIN_FILENO) {
+            if (dup2(input_fd, STDIN_FILENO) < 0) {
+                perror("dup2 input");
+                _exit(1);
+            }
+            close(input_fd);
+        }
+
+        if (output_fd != STDOUT_FILENO) {
+            if (dup2(output_fd, STDOUT_FILENO) < 0) {
+                perror("dup2 output");
+                _exit(1);
+            }
+            close(output_fd);
+        }
+
+        execvp(arguments[0], arguments);
+
+        perror(arguments[0]);
+        _exit(127);
+    }
+
+    if (background) {
+        setpgid(pid, pid);
+        printf("[Background process %d]\n", pid);
+    } else {
+        setpgid(pid, pgid == 0 ? pid : pgid);
+    }
+}
+
+/* Execute a command or pipeline. */
+void execute_command(char *tokens[], int count) {
+
+    char *commands[MAX_PIPE_COMMANDS][MAX_COMMAND_LINE_ARGS];
+    int command_count = 0;
+    int argument_index = 0;
+
+    char *input_file = NULL;
+    char *output_file = NULL;
+    int background = 0;
+
+    memset(commands, 0, sizeof(commands));
+
+    commands[0][0] = NULL;
+
+    for (int i = 0; i < count; i++) {
+
+        if (strcmp(tokens[i], "&") == 0) {
+            if (i != count - 1) {
+                fprintf(stderr, "& must be at the end of a command\n");
+                return;
+            }
+            background = 1;
+            continue;
+        }
+
+        if (strcmp(tokens[i], "|") == 0) {
+            if (argument_index == 0 ||
+                command_count >= MAX_PIPE_COMMANDS - 1) {
+                fprintf(stderr, "Invalid pipe\n");
+                return;
+            }
+
+            commands[command_count][argument_index] = NULL;
+            command_count++;
+            argument_index = 0;
+            continue;
+        }
+
+        if (strcmp(tokens[i], "<") == 0) {
+            if (input_file != NULL || i + 1 >= count) {
+                fprintf(stderr, "Invalid input redirection\n");
+                return;
+            }
+
+            input_file = tokens[++i];
+            continue;
+        }
+
+        if (strcmp(tokens[i], ">") == 0) {
+            if (output_file != NULL || i + 1 >= count) {
+                fprintf(stderr, "Invalid output redirection\n");
+                return;
+            }
+
+            output_file = tokens[++i];
+            continue;
+        }
+
+        if (argument_index >= MAX_COMMAND_LINE_ARGS - 1) {
+            fprintf(stderr, "Too many arguments\n");
+            return;
+        }
+
+        commands[command_count][argument_index++] = tokens[i];
+    }
+
+    if (argument_index == 0) {
+        fprintf(stderr, "Invalid command\n");
+        return;
+    }
+
+    commands[command_count][argument_index] = NULL;
+    command_count++;
+
+    /* Open input and output files. */
+    int input_fd = STDIN_FILENO;
+    int output_fd = STDOUT_FILENO;
+
+    if (input_file != NULL) {
+        input_fd = open(input_file, O_RDONLY);
+
+        if (input_fd < 0) {
+            perror(input_file);
+            return;
+        }
+    }
+
+    if (output_file != NULL) {
+        output_fd = open(output_file,
+                         O_WRONLY | O_CREAT | O_TRUNC, 0644);
+
+        if (output_fd < 0) {
+            perror(output_file);
+
+            if (input_fd != STDIN_FILENO) {
+                close(input_fd);
+            }
+
+            return;
+        }
+    }
+
+    pid_t pids[MAX_PIPE_COMMANDS];
+    pid_t pgid = 0;
+    int previous_fd = input_fd;
+
+    timed_out = 0;
+
+    for (int i = 0; i < command_count; i++) {
+
+        int pipe_fd[2] = {-1, -1};
+
+        if (i < command_count - 1) {
+            if (pipe(pipe_fd) < 0) {
+                perror("pipe");
+                return;
+            }
+        }
+
+        int child_input = previous_fd;
+        int child_output =
+            (i == command_count - 1) ? output_fd : pipe_fd[1];
+
+        pid_t pid = fork();
+
+        if (pid < 0) {
+            perror("fork");
+
+            if (pipe_fd[0] >= 0) close(pipe_fd[0]);
+            if (pipe_fd[1] >= 0) close(pipe_fd[1]);
+
+            return;
+        }
+
+        if (pid == 0) {
+
+            if (pgid == 0) {
+                setpgid(0, 0);
+            } else {
+                setpgid(0, pgid);
+            }
+
+            signal(SIGINT, SIG_DFL);
+            signal(SIGALRM, SIG_DFL);
+
+            if (child_input != STDIN_FILENO) {
+                if (dup2(child_input, STDIN_FILENO) < 0) {
+                    perror("dup2");
+                    _exit(1);
+                }
+            }
+
+            if (child_output != STDOUT_FILENO) {
+                if (dup2(child_output, STDOUT_FILENO) < 0) {
+                    perror("dup2");
+                    _exit(1);
+                }
+            }
+
+            if (previous_fd != STDIN_FILENO) {
+                close(previous_fd);
+            }
+
+            if (pipe_fd[0] >= 0) close(pipe_fd[0]);
+            if (pipe_fd[1] >= 0) close(pipe_fd[1]);
+
+            if (input_fd != STDIN_FILENO &&
+                input_fd != previous_fd) {
+                close(input_fd);
+            }
+
+            if (output_fd != STDOUT_FILENO &&
+                output_fd != pipe_fd[1]) {
+                close(output_fd);
+            }
+
+            execvp(commands[i][0], commands[i]);
+
+            perror(commands[i][0]);
+            _exit(127);
+        }
+
+        if (pgid == 0) {
+            pgid = pid;
+        }
+
+        setpgid(pid, pgid);
+        pids[i] = pid;
+
+        if (previous_fd != STDIN_FILENO) {
+            close(previous_fd);
+        }
+
+        if (pipe_fd[1] >= 0) {
+            close(pipe_fd[1]);
+        }
+
+        previous_fd = pipe_fd[0];
+    }
+
+    if (previous_fd != STDIN_FILENO) {
+        close(previous_fd);
+    }
+
+    if (input_fd != STDIN_FILENO) {
+        close(input_fd);
+    }
+
+    if (output_fd != STDOUT_FILENO) {
+        close(output_fd);
+    }
+    if (background) {
+        printf("[Background process group %d]\n", pgid);
+        return;
+    }
+    /* Set up the foreground process timeout. */
+    foreground_pgid = pgid;
+    alarm(TIME_LIMIT);
+    /* Wait for all processes in the pipeline. */
+    for (int i = 0; i < command_count; i++) {
+        int status;
+        pid_t result;
+        do {
+            result = waitpid(pids[i], &status, 0);
+        } while (result < 0 && errno == EINTR);
+        if (result < 0 && errno != ECHILD) {
+            perror("waitpid");
+        }
+    }
+    alarm(0);
+    foreground_pgid = 0;
+    if (timed_out) {
+        fprintf(stderr,
+                "Command terminated: exceeded %d seconds\n",
+                TIME_LIMIT);
+    }
+}
+int main(void) {
+    char command_line[MAX_COMMAND_LINE_LEN];
+    char *arguments[MAX_COMMAND_LINE_ARGS];
+    char expanded[MAX_COMMAND_LINE_ARGS][MAX_COMMAND_LINE_LEN];
+    /* Ignore Ctrl+C in the shell itself. */
+    signal(SIGINT, SIG_IGN);
+    /* Install the foreground timeout handler. */
+    signal(SIGALRM, timer_handler);
+    while (true) {
+        /* Reap completed background processes. */
+        while (waitpid(-1, NULL, WNOHANG) > 0) {
+        }
+        char cwd[MAX_COMMAND_LINE_LEN];
+
+        if (getcwd(cwd, sizeof(cwd)) != NULL) {
+            printf("%s%s", cwd, prompt);
+        } else {
+            printf("%s", prompt);
+        }
+        fflush(stdout);
+
+        if (fgets(command_line, sizeof(command_line), stdin) == NULL) {
+            printf("\n");
+            break;
+        }
+        command_line[strcspn(command_line, "\n")] = '\0';
+
+        int argument_count =
+            tokenize(command_line, arguments, expanded);
+        if (argument_count == 0) {
+            continue;
+        }
+        /* Run built-ins directly in the shell. */
+        if (execute_builtin(arguments)) {
+            continue;
+        }
+
+        /* Execute external commands, redirection, and pipelines. */
+        execute_command(arguments, argument_count);
+    }
+
+    return 0;
+}
